@@ -1,0 +1,51 @@
+{
+  "p_y_given_label": {
+    "no": 0.011755322837922187,
+    "yes": 0.26232299695285893
+  },
+  "label_counts_cal": {
+    "no": 28838,
+    "yes": 11158
+  },
+  "rounds": {
+    "MC(label)": 2,
+    "MC(score clipped)": 4
+  },
+  "errors_pp": {
+    "Baseline": {
+      "True": 8.465,
+      "CC(label)": 19.855,
+      "Label-only": -0.1933911852727746,
+      "MC(label)": -0.15814720815749556,
+      "MC(score clipped)": -0.23185414152524786
+    },
+    "Country shift": {
+      "True": 8.94,
+      "CC(label)": 19.14,
+      "Label-only": -0.7285274270603576,
+      "MC(label)": -0.18012769182691457,
+      "MC(score clipped)": -0.12585305006361652
+    },
+    "Doc-type shift": {
+      "True": 6.7,
+      "CC(label)": 27.794999999999998,
+      "Label-only": 3.1188642023869604,
+      "MC(label)": 0.048166938660441916,
+      "MC(score clipped)": 0.06942022283109445
+    },
+    "Spain media": {
+      "True": 19.265,
+      "CC(label)": 17.349999999999998,
+      "Label-only": -8.914932328489371,
+      "MC(label)": -7.420274198771139,
+      "MC(score clipped)": -5.654036515568698
+    },
+    "Belgium TV": {
+      "True": 11.146666666666667,
+      "CC(label)": 14.986666666666665,
+      "Label-only": -3.422965832670771,
+      "MC(label)": -2.385858213400889,
+      "MC(score clipped)": -1.620175588447717
+    }
+  }
+}

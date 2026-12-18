@@ -1,0 +1,11 @@
+{
+ "LR": 16.62284458450449,
+ "df": 4,
+ "p": 0.0022877638064272856,
+ "post_logodds_by_subpop": {
+  "Belgium_newspaper": -0.490724533669677,
+  "Denmark_parliamentary_question": 0.29801986859635643,
+  "Spain_parliamentary_question": 0.1220305024426648,
+  "United States_bill": -0.39405597372937584
+ }
+}

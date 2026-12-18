@@ -4,19 +4,20 @@
 # LICENSE file in the root directory of this source tree.
 
 """
-Llama 3.3 70B replication script (SI Appendix S2).
+Llama 3.3 70B replication (SI Section S2, Table S1; Llama rows of Table S5).
 
-Reproduces the CAP Law & Crime prevalence estimation analysis using
-Llama 3.3 70B Instruct verbalized confidence scores (2-stage with nudge).
-Generates SI Appendix Table S3.
+Uses the first-token probability P(Yes)/(P(Yes)+P(No)) and the generated Yes/No
+token for all 105,000 documents (inference_output/llama-70b/full_scores.csv,
+produced by inference/llm_inference_logprob.py). Writes
+paper/images/llama_calibration.json and paper/images/llama_biases.json;
+label_variant.py adds MCGrad on the Yes/No label.
 
-Usage:
-    conda run -n mcgrad_tutorials python3 cap_analysis/llama/run_llama.py
+Usage (repo root):
+    python cap_analysis/llama/run_llama.py
 
-Requires:
-    - cap_analysis/data/full_sample.csv (105K documents)
-    - cap_analysis/data/inference_output/llama-70b-verbalized-2stage/full_codebook.csv
+Requires cap_analysis/data/full_sample.csv (built by cap_analysis/prepare_data.py).
 """
+import json
 import logging
 import os
 import warnings
@@ -29,10 +30,11 @@ logging.getLogger('mcgrad').setLevel(logging.WARNING)
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
+from lightgbm import LGBMClassifier
 from sklearn.metrics import roc_auc_score, roc_curve
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from mcgrad import methods as mcgrad_methods
+from mcgrad.metrics import MulticalibrationError
 
 np.random.seed(42)
 
@@ -52,7 +54,6 @@ SUBPOP_MAP = {
 CAL_SUBPOPS = ['denmark_questions', 'spain_questions', 'us_bills', 'belgium_newspaper']
 CAT_FEATS = ['doc_type', 'country', 'party']
 NUM_FEATS = ['decade']
-IPW_FEATS = ['country', 'doc_type', 'decade']
 N_TARGET = 20_000
 
 # ============================================================
@@ -61,8 +62,9 @@ N_TARGET = 20_000
 print("Loading data...")
 data_df = pd.read_csv(os.path.join(DATA_DIR, 'full_sample.csv'))
 scores_df = pd.read_csv(os.path.join(
-    DATA_DIR, 'inference_output/llama-70b-verbalized-2stage/full_codebook.csv'
+    DATA_DIR, os.environ.get('LLAMA_SCORES', 'inference_output/llama-70b/full_scores.csv')
 ))
+assert (scores_df['id'].values == data_df['id'].values).all()  # row alignment check
 data_df['llm_score'] = scores_df['score'].astype(float)
 
 subpop_keys = pd.Series(list(zip(data_df['country'], data_df['doc_type'])))
@@ -126,6 +128,36 @@ for df in [test_df, ood_spain, ood_belgium]:
     )
 
 # ============================================================
+# Calibration metrics before and after MCGrad (SI)
+# ============================================================
+# Global ECCE and MCE on held-out data, with MCE segments built from the
+# same features MCGrad uses. Absolute values are in probability units.
+def calibration_metrics(df, score_col, label_col, categorical, numerical):
+    m = MulticalibrationError(
+        df, label_col, score_col,
+        categorical_segment_columns=categorical,
+        numerical_segment_columns=numerical,
+        precision_dtype='float64',
+    )
+    return {'ecce': float(m.global_ecce), 'ecce_sigma': float(m.global_ecce_sigma),
+            'mce': float(m.mce), 'mce_sigma': float(m.mce_sigma)}
+
+
+_calib = {
+    name: {
+        stage: calibration_metrics(df, col, LABEL, CAT_FEATS, NUM_FEATS)
+        for stage, col in [('pre', 'llm_score'), ('post', 'mc_pred')]
+    }
+    for name, df in [('In-distribution test', test_df),
+                     ('Spain media', ood_spain), ('Belgium TV', ood_belgium)]
+}
+IMG_DIR = os.path.join(SCRIPT_DIR, '..', '..', 'paper', 'images')
+_dump_path = os.path.join(IMG_DIR, 'llama_calibration.json')
+with open(_dump_path, 'w') as _f:
+    json.dump(_calib, _f, indent=2)
+print(f"  Saved {_dump_path}")
+
+# ============================================================
 # 5. Calibration parameters for CC, RG, SLD, IPW
 # ============================================================
 fpr_arr, tpr_arr, thresholds = roc_curve(cal_df[LABEL], cal_df['llm_score'])
@@ -156,19 +188,26 @@ def sld_estimate(scores, source_prevalence, max_iter=100, tol=1e-6):
 
 
 def ipw_estimate(cal, target):
-    """Inverse-probability-weighted prevalence estimate."""
-    combined = pd.concat([
-        cal[IPW_FEATS].assign(_t=0),
-        target[IPW_FEATS].assign(_t=1),
-    ], ignore_index=True)
-    X = pd.get_dummies(combined[IPW_FEATS], drop_first=True).values.astype(float)
-    z = combined['_t'].values
-    clf = LogisticRegression(max_iter=1000, random_state=42)
-    clf.fit(X, z)
-    n = len(cal)
-    p = clf.predict_proba(X[:n])[:, 1]
-    weights = p / np.maximum(1 - p, 1e-10)
-    return np.clip(np.average(cal[LABEL].values, weights=weights), 0, 1)
+    """Inverse probability weighting prevalence estimate.
+
+    The calibration-vs-target propensity is a default LightGBM classifier on
+    the same features MCGrad uses, cross-fitted over 5 folds so each weight
+    comes from a model that did not see that row.
+    """
+    features = CAT_FEATS + NUM_FEATS
+    X = pd.concat([cal[features], target[features]], ignore_index=True)
+    for c in CAT_FEATS:
+        X[c] = X[c].astype(str).astype('category')
+    z = np.r_[np.zeros(len(cal)), np.ones(len(target))]
+    p = np.zeros(len(X))
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    for train_idx, test_idx in folds.split(X, z):
+        clf = LGBMClassifier(random_state=42, verbose=-1)
+        clf.fit(X.iloc[train_idx], z[train_idx])
+        p[test_idx] = clf.predict_proba(X.iloc[test_idx])[:, 1]
+    p = p[:len(cal)]
+    w = p / np.maximum(1 - p, 1e-10)
+    return np.clip(np.average(cal[LABEL].values, weights=w), 0, 1)
 
 
 # ============================================================
@@ -206,6 +245,7 @@ print(
 )
 print("-" * 75)
 
+llama_biases = {}
 for name, target in scenarios.items():
     true_prev = target[LABEL].mean()
     cc = (target['llm_score'] >= THRESHOLD).mean()
@@ -214,7 +254,9 @@ for name, target in scenarios.items():
         rg = float(np.clip((cc - cal_fpr) / denom, 0, 1))
     else:
         rg = float(cc)
-    sld = sld_estimate(target['llm_score'].values, src_prev)
+    # SLD assumes calibrated source posteriors, so it runs on the
+    # isotonic-recalibrated scores rather than the raw scores.
+    sld = sld_estimate(target['iso_pred'].values, src_prev)
     ipw = ipw_estimate(cal_df, target)
     iso = target['iso_pred'].mean()
     mc = target['mc_pred'].mean()
@@ -222,12 +264,17 @@ for name, target in scenarios.items():
     def fmt_bias(estimate):
         return f"{(estimate - true_prev) * 100:+.1f}"
 
+    llama_biases[name] = {'True': true_prev * 100, 'CC': (cc - true_prev) * 100, 'RG': (rg - true_prev) * 100,
+                          'SLD': (sld - true_prev) * 100, 'IPW': (ipw - true_prev) * 100,
+                          'Iso': (iso - true_prev) * 100, 'MC (score)': (mc - true_prev) * 100}
     print(
         f"{name:<18} {true_prev:>5.1%}  "
         f"{fmt_bias(cc):>7} {fmt_bias(rg):>7} {fmt_bias(sld):>7} "
         f"{fmt_bias(ipw):>7} {fmt_bias(iso):>7} {fmt_bias(mc):>7}"
     )
 
+with open(os.path.join(IMG_DIR, 'llama_biases.json'), 'w') as _f:
+    json.dump(llama_biases, _f, indent=2)
 print("\nCC = Classify & Count, RG = Rogan-Gladen, SLD = Saerens-Latinne-Decaestecker")
 print("IPW = Importance-weighted, Iso = Isotonic regression")
 print(f"\nThreshold (Youden's J): {THRESHOLD:.4f}")

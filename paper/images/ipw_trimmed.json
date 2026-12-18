@@ -1,0 +1,74 @@
+{
+ "note": "IPW with weights trimmed at the 99.9th percentile; point estimates on the full calibration sample; 95% percentile intervals from bootstrap replicates (ACS 50, CAP 100). Produced by the IPW-variant analysis (revision).",
+ "cap": {
+  "Baseline": {
+   "point": 0.051023071607263215,
+   "ci_low": -1.0959408059656246,
+   "ci_high": 0.9456202355932583
+  },
+  "Country shift": {
+   "point": -0.4565795810241677,
+   "ci_low": -1.5602421707457739,
+   "ci_high": 1.3717885894567998
+  },
+  "Doc-type shift": {
+   "point": -0.27662768824443656,
+   "ci_low": -0.9617578957903006,
+   "ci_high": 0.8790097913179931
+  },
+  "Spain media": {
+   "point": -11.906423928944859,
+   "ci_low": -12.921344639326769,
+   "ci_high": -10.262347317118923
+  },
+  "Belgium TV": {
+   "point": -2.3495654150452934,
+   "ci_low": -3.424507498201068,
+   "ci_high": -1.235610718806855
+  }
+ },
+ "acs": {
+  "In-Dist|Original": {
+   "point": -0.35058980918851734,
+   "ci_low": -0.554078400381294,
+   "ci_high": 0.3300510572584161
+  },
+  "In-Dist|Young-skewed": {
+   "point": -0.06400172446043573,
+   "ci_low": -0.21291819958488278,
+   "ci_high": 0.3670076040310423
+  },
+  "In-Dist|Old-skewed": {
+   "point": 0.41967074968908,
+   "ci_low": -0.047391367853352115,
+   "ci_high": 0.7386346339282555
+  },
+  "In-Dist|Bimodal": {
+   "point": 0.3781358196422474,
+   "ci_low": -0.018199465564247286,
+   "ci_high": 0.5519228967944262
+  },
+  "OOD|Original": {
+   "point": 1.456942193101629,
+   "ci_low": 0.9433302179820634,
+   "ci_high": 1.9177673743394934
+  },
+  "OOD|Young-skewed": {
+   "point": 1.036377249428508,
+   "ci_low": 0.6653688190219168,
+   "ci_high": 1.3369076482775244
+  },
+  "OOD|Old-skewed": {
+   "point": 2.2797258273138388,
+   "ci_low": 1.7386575448226274,
+   "ci_high": 2.66223526750252
+  },
+  "OOD|Bimodal": {
+   "point": 1.671239872232294,
+   "ci_low": 1.323358290974906,
+   "ci_high": 1.9606756507794876
+  }
+ },
+ "cap_n_boot": 100,
+ "acs_n_boot": 50
+}

@@ -6,15 +6,16 @@
 """Reproduce simulation results: prevalence estimation bias under covariate shift.
 
 Generates:
-  - Figure 1 (paper):  4-method bias line plot (CC, RG, Isotonic, MCGrad), clipped ±40%
+  - Figure 1 (paper):  5-line bias plot (CC at two thresholds, RG, isotonic, MCGrad), clipped ±40%
   - Figure S2 (SI):    RMSE for the same 4 methods
   - Figure S3 (SI):    All 7 methods bias line plot
   - Console summary table
 
 Usage:
-    conda run -n mcgrad_tutorials python3 simulation/run_simulation.py
+    python simulation/run_simulation.py
 """
 
+import json
 import numpy as np
 import os
 import sys
@@ -25,7 +26,8 @@ import matplotlib.pyplot as plt
 
 # Ensure helpers is importable regardless of cwd
 sys.path.insert(0, os.path.dirname(__file__))
-from helpers import compute_bias_curves_bootstrap
+from helpers import compute_bias_curves_bootstrap, fit_estimators, generate_data
+from mcgrad.metrics import MulticalibrationError
 
 IMG_DIR = os.path.join(os.path.dirname(__file__), '..', 'paper', 'images')
 os.makedirs(IMG_DIR, exist_ok=True)
@@ -42,38 +44,62 @@ plt.rcParams.update({
 })
 
 # ============================================================
-# Simulation parameters (same as notebook)
+# Simulation parameters
 # ============================================================
 B = 50
 N_SAMPLES = 10_000
 N_CALIBRATION = 10_000
 P_X0 = 0.5
-P_Y_GIVEN_X1 = 0.85
-BIAS_B = 0.9
-BIAS_C = 1.1
+# P(Y=1 | X, U) = sigmoid(a_X + b U); gives P(Y=1|X=0) ~ 0.19, P(Y=1|X=1) ~ 0.75
+INTERCEPTS = {0: -2.0, 1: 1.5}
+SLOPE = 1.5
+# Score logit offset: classifier inflates scores for X=0, calibrated for X=1
+SCORE_OFFSETS = {0: 0.8, 1: 0.0}
 SHIFT_RANGE = (0.01, 0.99)
 N_POINTS = 20
 
 # ============================================================
 # Run bootstrap simulation
 # ============================================================
-print(f"Running simulation (B={B} bootstrap iterations, n={N_SAMPLES})...")
-np.random.seed(42)
+print(f"Running simulation (B={B} runs, n={N_SAMPLES})...")
 
 results = compute_bias_curves_bootstrap(
     B=B,
     n_samples=N_SAMPLES,
     n_calibration=N_CALIBRATION,
     p_x0=P_X0,
-    p_y_given_x1=P_Y_GIVEN_X1,
-    bias_b=BIAS_B,
-    bias_c=BIAS_C,
-    original_p_x0=P_X0,
+    intercepts=INTERCEPTS,
+    slope=SLOPE,
+    score_offsets=SCORE_OFFSETS,
     shift_range=SHIFT_RANGE,
     n_points=N_POINTS,
+    seed=42,
 )
 
 deltas = results['deltas']
+
+# ============================================================
+# Calibration metrics before and after MCGrad (SI)
+# ============================================================
+# Global ECCE and MCE on a fresh held-out sample from the calibration
+# distribution, with MCE segments on X. Absolute values are in probability units.
+_rng = np.random.default_rng(0)
+_calib_data = generate_data(N_CALIBRATION, P_X0, INTERCEPTS, SLOPE, SCORE_OFFSETS, _rng)
+_eval_data = generate_data(N_SAMPLES, P_X0, INTERCEPTS, SLOPE, SCORE_OFFSETS, _rng)
+_eval_data['mcgrad'] = fit_estimators(_calib_data)['mcgrad'].predict(
+    _eval_data, 'score', categorical_feature_column_names=['X'])
+_calib = {}
+for stage, col in [('pre', 'score'), ('post', 'mcgrad')]:
+    m = MulticalibrationError(
+        _eval_data, 'Y', col, categorical_segment_columns=['X'],
+        precision_dtype='float64',
+    )
+    _calib[stage] = {'ecce': float(m.global_ecce), 'ecce_sigma': float(m.global_ecce_sigma),
+                     'mce': float(m.mce), 'mce_sigma': float(m.mce_sigma)}
+_dump_path = os.path.join(IMG_DIR, 'sim_calibration.json')
+with open(_dump_path, 'w') as _f:
+    json.dump({'In-distribution test': _calib}, _f, indent=2)
+print(f"  Saved {_dump_path}")
 
 # ============================================================
 # Figure 1: 4-method bias line plot (paper main text)
@@ -81,27 +107,31 @@ deltas = results['deltas']
 print("Generating Figure 1 (4-method bias line plot)...")
 
 methods_main = [
-    ('Classify & Count', results['avg_cc'], '#e41a1c', '-'),
-    ('Rogan-Gladen',     results['avg_rg'], '#377eb8', '-'),
-    ('Isotonic Regression', results['avg_calibrated'], '#ff7f00', '-'),
-    ('MCGrad',           results['avg_multicalibrated'], '#4daf4a', '-'),
+    ('Classify & Count (0.5 threshold)', 'cc', '#e41a1c', '-'),
+    ('Classify & Count (matched threshold)', 'cc_matched', '#e41a1c', '--'),
+    ('Rogan-Gladen',     'rg', '#377eb8', '-'),
+    ('Isotonic recalibration', 'isotonic', '#ff7f00', '-'),
+    ('MCGrad',           'mcgrad', '#4daf4a', '-'),
 ]
+
 
 fig1, ax1 = plt.subplots(figsize=(7, 3.5))
 
-for name, bias_curve, color, ls in methods_main:
-    # Mask values outside the visible range with NaN so the line breaks at
-    # the boundary instead of flatlining along it.
-    visible = np.where((bias_curve >= -40) & (bias_curve <= 40),
-                       bias_curve, np.nan)
-    ax1.plot(deltas, visible, color=color, linestyle=ls, linewidth=1.8,
-             label=name, zorder=3)
+for name, key, color, ls in methods_main:
+    # One faint line per run shows run-to-run spread; the thick line is the mean.
+    for run in results[f'all_{key}']:
+        ax1.plot(deltas, run, color=color, linewidth=0.4,
+                 alpha=0.15, zorder=2)
+    ax1.plot(deltas, results[f'avg_{key}'], color=color,
+             linestyle=ls, linewidth=1.8, label=name, zorder=3)
 
 ax1.axhline(y=0, color='#cccccc', linewidth=0.8, zorder=1)
 ax1.axvline(x=0, color='#eeeeee', linewidth=0.5, zorder=0)
 ax1.set_xlabel('Distribution shift: $\\Delta P(X\\!=\\!0)$')
-ax1.set_ylabel('Average bias (%)')
-ax1.set_ylim(-42, 42)
+ax1.set_ylabel('Relative bias (%)')
+# Lines leaving the range are clipped at the axes frame, so every curve
+# runs to the edge where it crosses it.
+ax1.set_ylim(-40, 40)
 ax1.legend(fontsize=8, loc='lower left')
 fig1.tight_layout()
 fig1.savefig(os.path.join(IMG_DIR, 'figure_sim_lineplot.png'), dpi=300, bbox_inches='tight')
@@ -116,8 +146,8 @@ print("Generating Figure S2 (RMSE)...")
 methods_rmse = [
     ('Classify & Count',    np.sqrt(results['mse_cc']),            '#e41a1c', '-'),
     ('Rogan-Gladen',        np.sqrt(results['mse_rg']),            '#377eb8', '-'),
-    ('Isotonic Regression', np.sqrt(results['mse_calibrated']),    '#ff7f00', '-'),
-    ('MCGrad',              np.sqrt(results['mse_multicalibrated']), '#4daf4a', '-'),
+    ('Isotonic recalibration', np.sqrt(results['mse_isotonic']),    '#ff7f00', '-'),
+    ('MCGrad',              np.sqrt(results['mse_mcgrad']), '#4daf4a', '-'),
 ]
 
 fig2, ax2 = plt.subplots(figsize=(7, 3.5))
@@ -150,15 +180,15 @@ methods_all = [
     ('Rogan-Gladen',        results['avg_rg'],           '#2ca02c', '-'),
     ('PACC',                results['avg_pacc'],         '#bcbd22', '-'),
     ('SLD (EMQ)',           results['avg_sld'],          '#17becf', '-'),
-    ('Isotonic Regression', results['avg_calibrated'],   '#ff7f00', '-'),
-    ('MCGrad',              results['avg_multicalibrated'], '#4daf4a', '-'),
+    ('Isotonic recalibration', results['avg_isotonic'],   '#ff7f00', '-'),
+    ('MCGrad',              results['avg_mcgrad'], '#4daf4a', '-'),
 ]
 
 fig3, ax3 = plt.subplots(figsize=(7, 3.5))
 
 for name, bias_curve, color, ls in methods_all:
     lw = 2.0 if name in ('MCGrad', 'Classify & Count') else 1.2
-    alpha = 1.0 if name in ('MCGrad', 'Classify & Count', 'Isotonic Regression') else 0.6
+    alpha = 1.0 if name in ('MCGrad', 'Classify & Count', 'Isotonic recalibration') else 0.6
     ax3.plot(deltas, bias_curve, color=color, linestyle=ls, linewidth=lw,
              label=name, zorder=3, alpha=alpha)
 
@@ -178,8 +208,8 @@ plt.close(fig3)
 print("\n" + "=" * 70)
 print("SIMULATION RESULTS SUMMARY")
 print("=" * 70)
-print(f"Parameters: B={B}, n={N_SAMPLES}, P(Y=1|X=1)={P_Y_GIVEN_X1}, "
-      f"bias_b={BIAS_B}, bias_c={BIAS_C}")
+print(f"Parameters: B={B}, n={N_SAMPLES}, intercepts={INTERCEPTS}, "
+      f"slope={SLOPE}, score_offsets={SCORE_OFFSETS}")
 print()
 
 # Bin shifts for summary
@@ -193,11 +223,12 @@ bins = [
 all_methods_summary = [
     ('Uncalibrated',        results['avg_uncalibrated'],     results['mse_uncalibrated']),
     ('Classify & Count',    results['avg_cc'],               results['mse_cc']),
+    ('CC, matched thresh.', results['avg_cc_matched'],       results['mse_cc_matched']),
     ('Rogan-Gladen',        results['avg_rg'],               results['mse_rg']),
     ('PACC',                results['avg_pacc'],             results['mse_pacc']),
     ('SLD (EMQ)',           results['avg_sld'],              results['mse_sld']),
-    ('Isotonic Regression', results['avg_calibrated'],       results['mse_calibrated']),
-    ('MCGrad',              results['avg_multicalibrated'],  results['mse_multicalibrated']),
+    ('Isotonic recalibration', results['avg_isotonic'],       results['mse_isotonic']),
+    ('MCGrad',              results['avg_mcgrad'],  results['mse_mcgrad']),
 ]
 
 header = f"{'Method':<22}" + "".join(f"{'|Bias|':>10}" for _, _ in bins)

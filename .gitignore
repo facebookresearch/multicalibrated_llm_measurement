@@ -1,12 +1,20 @@
 # Data files
-data/
+/data/
+cap_analysis/data/raw/
 *.csv
 *.parquet
 *.zip
 
-# Exception: merged inference results and sample files (expensive to recompute)
+# Exceptions: released model outputs, the evaluation sample and SI results
 !cap_analysis/data/inference_output/**/merged.csv
+!cap_analysis/data/inference_output/**/raw_results.csv
+!cap_analysis/data/inference_output/llama-70b/full_scores.csv
+!cap_analysis/data/inference_output/**/requests.jsonl.gz
 !cap_analysis/data/opus_30k_sample.csv
+!results/**/*.csv
+!results/*.csv
+results/*.pkl
+data/acs/.later_years
 
 # macOS
 .DS_Store
@@ -58,7 +66,16 @@ env/
 # Logs
 *.log
 
+# Local R library for the ReadMe2 baseline attempt
+cap_analysis/.rlibs/
+
 # LLM related
 .claude/
 CLAUDE.md
 cap_analysis_data_backup/
+
+# PA revision working materials (private; not for the public repo)
+revision/
+
+# Uncompressed API request logs (released as .jsonl.gz)
+*.jsonl

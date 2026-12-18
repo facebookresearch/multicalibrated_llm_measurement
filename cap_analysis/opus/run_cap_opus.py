@@ -7,12 +7,16 @@
 CAP Opus reproduction script.
 
 Reproduces the CAP (Comparative Agendas Project) analysis using Claude Opus 4.6
-inference results on 30K documents. Generates Figure 3 (bias dot plot) and
-SI Figure S4 (score distribution), plus a console results summary.
+inference results on 30K documents. Writes the CAP errors for Figure 2
+(cap_biases.json), the SI score-distribution figure and calibration metrics
+(cap_calibration.json, SI Table S5), plus a console results summary.
 
-Usage:
-    conda run -n mcgrad_tutorials python3 cap_analysis/opus/run_cap_opus.py
+Usage (repo root):
+    python cap_analysis/opus/run_cap_opus.py
+Set CAP_OUT_DIR to write elsewhere and OPUS_BINARY / OPUS_PYN to analyse other
+classifier outputs (e.g. xlmr-finetuned-{binary,pyn}, SI Section S11).
 """
+import json
 import logging
 import os
 import warnings
@@ -30,14 +34,18 @@ import numpy as np
 import pandas as pd
 
 np.random.seed(42)
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split
+from lightgbm import LGBMClassifier
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from mcgrad import methods as mcgrad_methods
+from mcgrad.metrics import MulticalibrationError
 
 # Resolve paths relative to this file so the script runs from any cwd.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, '..', 'data')
-IMG_DIR = os.path.join(SCRIPT_DIR, '..', '..', 'paper', 'images')
+IMG_DIR = os.environ.get('CAP_OUT_DIR', os.path.join(SCRIPT_DIR, '..', '..', 'paper', 'images'))
+# Opus output folders under inference_output/ (override to analyse the clean API re-run)
+OPUS_BINARY = os.environ.get('OPUS_BINARY', 'opus-4-6-api-binary')
+OPUS_PYN = os.environ.get('OPUS_PYN', 'opus-4-6-api-pyn')
 os.makedirs(IMG_DIR, exist_ok=True)
 
 plt.rcParams.update({
@@ -61,13 +69,13 @@ sample['text_len'] = sample['text'].str.len()
 
 # Binary campaign (has ~100 duplicate IDs)
 binary = pd.read_csv(
-    os.path.join(DATA_DIR, 'inference_output/claude-opus-30k-binary/merged.csv')
+    os.path.join(DATA_DIR, 'inference_output', OPUS_BINARY, 'merged.csv')
 ).drop_duplicates(subset='id', keep='first')
 binary['llm_yes'] = (binary['answer'].str.lower() == 'yes').astype(int)
 
 # P(Y/N) campaign
 pyn = pd.read_csv(
-    os.path.join(DATA_DIR, 'inference_output/claude-opus-30k-pyn/merged.csv')
+    os.path.join(DATA_DIR, 'inference_output', OPUS_PYN, 'merged.csv')
 )
 
 # Merge
@@ -116,10 +124,17 @@ CAT_PYN = ['country', 'doc_type', 'party']
 NUM = ['decade', 'text_len']
 
 for df in [cal_df, test_df, ood_spain, ood_belgium]:
-    df['binary_init'] = BASE_RATE
     df['llm_label'] = df['llm_yes'].map({1: 'yes', 0: 'no'})
 
-# MCGrad with binary labels (base rate init + LLM label as feature)
+# Initialise the binary variant at the calibrated label, P(Y=1 | LLM label), estimated
+# on the calibration set; the label also enters as a feature. If early stopping selects
+# no boosting rounds (small calibration sets), the prediction falls back to this
+# two-value calibration rather than to a constant base rate that ignores the label.
+LABEL_INIT = cal_df.groupby('llm_label')['law_crime'].mean().clip(1e-4, 1 - 1e-4).to_dict()
+for df in [cal_df, test_df, ood_spain, ood_belgium]:
+    df['binary_init'] = df['llm_label'].map(LABEL_INIT)
+
+# MCGrad with binary labels (calibrated-label init + LLM label as feature)
 mcgrad_bin = mcgrad_methods.MCGrad(save_training_performance=True)
 mcgrad_bin = mcgrad_bin.fit(
     cal_df, 'binary_init', 'law_crime',
@@ -163,19 +178,25 @@ cal_fpr = ((cal_preds == 1) & (cal_labels == 0)).sum() / (1 - cal_labels).sum()
 src_prev = cal_df['law_crime'].mean()
 
 
-def ipw_estimate(cal, target, features=('country', 'doc_type', 'decade', 'text_len')):
-    """Inverse probability weighting prevalence estimate."""
-    features = list(features)
-    combined = pd.concat([
-        cal[features].assign(_t=0),
-        target[features].assign(_t=1),
-    ], ignore_index=True)
-    X = pd.get_dummies(combined[features], drop_first=True).values.astype(float)
-    z = combined['_t'].values
-    clf = LogisticRegression(max_iter=1000, random_state=42)
-    clf.fit(X, z)
-    n = len(cal)
-    p = clf.predict_proba(X[:n])[:, 1]
+def ipw_estimate(cal, target):
+    """Inverse probability weighting prevalence estimate.
+
+    The calibration-vs-target propensity is a default LightGBM classifier on
+    the same features MCGrad uses, cross-fitted over 5 folds so each weight
+    comes from a model that did not see that row.
+    """
+    features = CAT_PYN + NUM
+    X = pd.concat([cal[features], target[features]], ignore_index=True)
+    for c in CAT_PYN:
+        X[c] = X[c].astype(str).astype('category')
+    z = np.r_[np.zeros(len(cal)), np.ones(len(target))]
+    p = np.zeros(len(X))
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    for train_idx, test_idx in folds.split(X, z):
+        clf = LGBMClassifier(random_state=42, verbose=-1)
+        clf.fit(X.iloc[train_idx], z[train_idx])
+        p[test_idx] = clf.predict_proba(X.iloc[test_idx])[:, 1]
+    p = p[:len(cal)]
     w = p / np.maximum(1 - p, 1e-10)
     return np.clip(np.average(cal['law_crime'].values, weights=w), 0, 1)
 
@@ -234,7 +255,9 @@ for name, target in scenarios.items():
     iso = target['iso_pred'].mean()
     mcb = target['mc_bin'].mean()
     mcp = target['mc_pyn'].mean()
-    sld = sld_estimate(target['pyn_score'].values, src_prev)
+    # SLD assumes calibrated source posteriors, so it runs on the
+    # isotonic-recalibrated scores rather than the raw elicited ones.
+    sld = sld_estimate(target['iso_pred'].values, src_prev)
 
     all_results[name] = {
         'True Prevalence': tp,
@@ -251,72 +274,23 @@ methods = ['Classify &\nCount', 'Rogan-\nGladen', 'IPW',
            'Isotonic\nRegression', 'MC\n(binary)', 'MC\n(scores)']
 
 # ============================================================
-# 6. Figure 3: Bias dot plot (two panels)
+# 6. Absolute errors for Figure 2 (paper/make_figure_combined.py)
 # ============================================================
-print("Generating Figure 3 (bias dot plot)...")
-
-DOT_COLOR = '#333333'
-MEAN_COLOR = '#333333'
-n_methods = len(methods)
-x_methods = np.arange(n_methods)
-
-within_markers = ['o', 's', 'D']
-ood_markers = ['o', 's']
-
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 3.5),
-                                gridspec_kw={'width_ratios': [1, 1]})
-
-# --- Panel 1: Within calibration ---
-n_within = len(WITHIN_CAL_SCENARIOS)
-for i, method in enumerate(methods):
-    biases = [abs((all_results[s][method] - all_results[s]['True Prevalence']) * 100)
-              for s in WITHIN_CAL_SCENARIOS]
-    for j, sc_name in enumerate(WITHIN_CAL_SCENARIOS):
-        # Short label for legend
-        short = sc_name.split('\n')[0]
-        offset = (j - (n_within - 1) / 2) * 0.12
-        ax1.scatter(i + offset, biases[j],
-                    color=DOT_COLOR, marker=within_markers[j], s=35, zorder=5,
-                    edgecolors='white', linewidth=0.5,
-                    label=short if i == 0 else None)
-    mean_val = np.mean(biases)
-    ax1.plot([i - 0.3, i + 0.3], [mean_val, mean_val],
-             color=MEAN_COLOR, linewidth=2, zorder=4, alpha=0.4)
-
-ax1.set_xticks(x_methods)
-ax1.set_xticklabels(methods, fontsize=8)
-ax1.set_ylabel('|Bias| (percentage points)')
-ax1.set_title('Within calibration', fontsize=10)
-ax1.axhline(y=0, color='#eeeeee', linewidth=0.5)
-ax1.legend(fontsize=7, loc='upper left', title='Scenario', title_fontsize=7,
-           framealpha=0.95)
-
-# --- Panel 2: OOD ---
-n_ood = len(OOD_SCENARIOS)
-for i, method in enumerate(methods):
-    biases = [abs((all_results[s][method] - all_results[s]['True Prevalence']) * 100)
-              for s in OOD_SCENARIOS]
-    for j, sc_name in enumerate(OOD_SCENARIOS):
-        short = sc_name.split('\n')[0]
-        offset = (j - (n_ood - 1) / 2) * 0.12
-        ax2.scatter(i + offset, biases[j],
-                    color=DOT_COLOR, marker=ood_markers[j], s=35, zorder=5,
-                    edgecolors='white', linewidth=0.5,
-                    label=short if i == 0 else None)
-    mean_val = np.mean(biases)
-    ax2.plot([i - 0.3, i + 0.3], [mean_val, mean_val],
-             color=MEAN_COLOR, linewidth=2, zorder=4, alpha=0.4)
-
-ax2.set_xticks(x_methods)
-ax2.set_xticklabels(methods, fontsize=8)
-ax2.set_title('Out-of-distribution', fontsize=10)
-ax2.axhline(y=0, color='#eeeeee', linewidth=0.5)
-ax2.legend(fontsize=7, loc='upper left', title='Scenario', title_fontsize=7,
-           framealpha=0.95)
-
-fig.tight_layout()
-fig.savefig(os.path.join(IMG_DIR, 'figure_cap_v5.png'), dpi=300, bbox_inches='tight')
-print(f"  Saved {os.path.join(IMG_DIR, 'figure_cap_v5.png')}")
+# Dump absolute biases (pp) so the combined main-text figure can be rebuilt
+# without re-running the full analysis.
+_bias_dump = {
+    'methods': methods,
+    'within_scenarios': [s.split('\n')[0] for s in WITHIN_CAL_SCENARIOS],
+    'ood_scenarios': [s.split('\n')[0] for s in OOD_SCENARIOS],
+    'within': {m: [abs((all_results[s][m] - all_results[s]['True Prevalence']) * 100)
+                   for s in WITHIN_CAL_SCENARIOS] for m in methods},
+    'ood': {m: [abs((all_results[s][m] - all_results[s]['True Prevalence']) * 100)
+                for s in OOD_SCENARIOS] for m in methods},
+}
+_dump_path = os.path.join(IMG_DIR, 'cap_biases.json')
+with open(_dump_path, 'w') as _f:
+    json.dump(_bias_dump, _f, indent=2)
+print(f"  Saved {_dump_path}")
 
 # ============================================================
 # 7. SI Figure S4: Score distribution by label and sub-population
@@ -362,6 +336,38 @@ fig.savefig(
 print(f"  Saved {os.path.join(IMG_DIR, 'figure_cap_score_distribution.png')}")
 
 # ============================================================
+# Calibration metrics before and after MCGrad (SI)
+# ============================================================
+# Global ECCE and MCE on held-out data, with MCE segments built from the
+# same features MCGrad uses. Absolute values are in probability units.
+def calibration_metrics(df, score_col, label_col, categorical, numerical):
+    m = MulticalibrationError(
+        df, label_col, score_col,
+        categorical_segment_columns=categorical,
+        numerical_segment_columns=numerical,
+        precision_dtype='float64',
+    )
+    return {'ecce': float(m.global_ecce), 'ecce_sigma': float(m.global_ecce_sigma),
+            'mce': float(m.mce), 'mce_sigma': float(m.mce_sigma)}
+
+
+_calib = {}
+for variant, pre_col, post_col, cat in [('Binary', 'binary_init', 'mc_bin', CAT_BIN),
+                                         ('P(Y/N)', 'pyn_score', 'mc_pyn', CAT_PYN)]:
+    _calib[variant] = {
+        name: {
+            stage: calibration_metrics(df, col, 'law_crime', cat, NUM)
+            for stage, col in [('pre', pre_col), ('post', post_col)]
+        }
+        for name, df in [('In-distribution test', test_df),
+                         ('Spain media', ood_spain), ('Belgium TV', ood_belgium)]
+    }
+_dump_path = os.path.join(IMG_DIR, 'cap_calibration.json')
+with open(_dump_path, 'w') as _f:
+    json.dump(_calib, _f, indent=2)
+print(f"  Saved {_dump_path}")
+
+# ============================================================
 # 8. Results summary table
 # ============================================================
 print("\n" + "=" * 90)
@@ -391,7 +397,7 @@ for sc_name in list(scenarios.keys()):
 
 print("-" * 90)
 print("Values are bias in percentage points (estimate - true prevalence).")
-print("SLD results printed for reference only (not in Figure 3, reported in SI table).")
+print("SLD results printed for reference only (SI Table S3).")
 print()
 
 # Calibration quality
